@@ -13,7 +13,11 @@ import {
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, parse } from 'node:path';
 import './AgentOutputBridge';
-import type { AnthropicChatModel as AnthropicChatModelType } from './AnthropicChatModel';
+import type {
+  AnthropicChatModel as AnthropicChatModelType,
+  AnthropicUsageMetadata,
+} from './AnthropicChatModel';
+import { normalizeAnthropicJsonSchema } from './StructuredOutput';
 import type { ChatOpenAI as ChatOpenAIType } from '@langchain/openai';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import type {
@@ -177,6 +181,7 @@ async function createUsageReporter(
           ? { usageMetadata: event.usageMetadata }
           : {}),
         ...(event.gemini ? { gemini: event.gemini } : {}),
+        ...(event.anthropic ? { anthropic: event.anthropic } : {}),
       }),
     };
 
@@ -1428,11 +1433,76 @@ export class UniversalChatModel implements INodeType {
             description: 'Only sample from the top K options for each subsequent token',
           },
           {
-            displayName: 'Extended / Adaptive Thinking',
-            name: 'thinking',
-            type: 'boolean',
-            default: false,
-            description: 'Enable reasoning mode for Claude models with a dedicated token budget',
+            displayName: 'Structured Output Schema (JSON)',
+            name: 'responseSchema',
+            type: 'string',
+            typeOptions: { rows: 10 },
+            default: '{\n  "type": "object",\n  "properties": {\n    "message": {\n      "type": "string"\n    }\n  },\n  "additionalProperties": false,\n  "required": ["message"]\n}',
+            description:
+              'Optional JSON Schema for native Anthropic structured outputs (output_config.format). Object schemas require additionalProperties: false, which is filled in automatically when omitted.',
+          },
+          {
+            displayName: 'Thinking Mode',
+            name: 'thinkingMode',
+            type: 'options',
+            options: [
+              {
+                name: 'Adaptive (Claude 4.6+ / 5+)',
+                value: 'adaptive',
+                description:
+                  'Let Claude dynamically decide when and how deeply to think. Pairs with Thinking / Output Effort.',
+              },
+              {
+                name: 'Manual Budget (Extended Thinking)',
+                value: 'enabled',
+                description:
+                  'Allocate a fixed reasoning token budget via Thinking Budget (Tokens) on models that support manual budgets.',
+              },
+              {
+                name: 'Disabled',
+                value: 'disabled',
+                description:
+                  'Explicitly disable thinking on models that allow turning it off.',
+              },
+            ],
+            default: 'adaptive',
+            description:
+              'Optional reasoning mode for Claude. Leave unset to use the model default, or combine Adaptive with Thinking / Output Effort.',
+          },
+          {
+            displayName: 'Thinking / Output Effort',
+            name: 'effort',
+            type: 'options',
+            options: [
+              {
+                name: 'Low',
+                value: 'low',
+                description: 'Minimal reasoning and faster, more concise responses',
+              },
+              {
+                name: 'Medium',
+                value: 'medium',
+                description: 'Balanced reasoning depth and latency',
+              },
+              {
+                name: 'High',
+                value: 'high',
+                description: 'Thorough reasoning for complex tasks',
+              },
+              {
+                name: 'Extra High (xhigh)',
+                value: 'xhigh',
+                description: 'Deeper reasoning depth on Claude 4.7+ / 5+ models',
+              },
+              {
+                name: 'Max',
+                value: 'max',
+                description: 'Maximum reasoning effort on supported frontier models',
+              },
+            ],
+            default: 'medium',
+            description:
+              'Controls reasoning and response effort via output_config.effort. Works with Adaptive Thinking or standalone on supported models.',
           },
           {
             displayName: 'Thinking Budget (Tokens)',
@@ -1440,12 +1510,64 @@ export class UniversalChatModel implements INodeType {
             type: 'number',
             typeOptions: { minValue: 1024, numberPrecision: 0 },
             default: 2048,
-            displayOptions: {
-              show: {
-                thinking: [true],
+            description:
+              'Token budget for Manual Budget (Extended Thinking) mode (minimum 1024). Max Output Tokens must be strictly greater than this budget. Do not combine with Adaptive Thinking.',
+          },
+          {
+            displayName: 'Include Thoughts',
+            name: 'includeThoughts',
+            type: 'boolean',
+            default: false,
+            description:
+              'Request summarized thinking blocks (display: "summarized") and expose available thoughts in model and AI Agent outputs. Thoughts remain hidden unless this option is enabled.',
+          },
+          {
+            displayName: 'Include Anthropic Request Details in Output',
+            name: 'includeRequestDetailsInOutput',
+            type: 'boolean',
+            default: false,
+            description:
+              'Include the full Anthropic request and response for each API call in anthropicRequests, alongside raw provider usage and token counts. This can include system prompts, chat history, tool schemas and tool results.',
+          },
+          {
+            displayName: 'Prompt Caching',
+            name: 'promptCaching',
+            type: 'options',
+            options: [
+              {
+                name: 'Disabled',
+                value: 'disabled',
+                description: 'Do not send top-level automatic cache_control',
               },
+              {
+                name: 'Automatic (5-Minute TTL)',
+                value: '5m',
+                description:
+                  'Send top-level cache_control: { type: "ephemeral", ttl: "5m" } to automatically cache prompt prefixes across multi-turn agent calls',
+              },
+              {
+                name: 'Automatic (1-Hour TTL)',
+                value: '1h',
+                description:
+                  'Send top-level cache_control: { type: "ephemeral", ttl: "1h" } for longer-lived prompt prefix caching',
+              },
+            ],
+            default: '5m',
+            description:
+              'Enable Anthropic automatic prompt caching via top-level cache_control. Recommended for AI Agents with large system prompts, tool schemas, and multi-turn histories.',
+          },
+          {
+            displayName: 'Model Request Timeout',
+            name: 'requestTimeoutMs',
+            type: 'number',
+            default: 60000,
+            typeOptions: {
+              minValue: 0,
+              maxValue: 900000,
+              numberStepSize: 1000,
             },
-            description: 'Token budget for thinking (minimum 1024). Max Output Tokens must be greater than this budget.',
+            description:
+              'Maximum milliseconds for each Anthropic provider request. A timeout is retryable when Retry On Fail is enabled. Set 0 to disable the limit.',
           },
           {
             displayName: 'Base URL Override',
@@ -1454,6 +1576,16 @@ export class UniversalChatModel implements INodeType {
             default: '',
             placeholder: 'https://api.anthropic.com',
             description: 'Override API base URL for proxies or custom enterprise gateways',
+          },
+          {
+            displayName: 'Custom Headers (JSON)',
+            name: 'customHeaders',
+            type: 'string',
+            typeOptions: { rows: 3 },
+            default: '',
+            placeholder: '{"X-Tenant-Id": "acme", "anthropic-beta": "context-1m-2025-08-07"}',
+            description:
+              'Optional JSON object of additional HTTP headers sent with every Anthropic or AI Gateway request (e.g. tenant, routing, auth, or anthropic-beta headers).',
           },
           {
             displayName: 'Server-Side Tools',
@@ -1684,8 +1816,12 @@ export class UniversalChatModel implements INodeType {
         try {
           const creds = await this.getCredentials('anthropicApi');
           if (creds && typeof creds.apiKey === 'string') apiKey = creds.apiKey.trim();
-          if (creds && typeof creds.baseUrl === 'string' && creds.baseUrl.trim()) {
-            baseUrl = creds.baseUrl.trim();
+          const credUrl =
+            creds && (typeof creds.url === 'string' || typeof creds.baseUrl === 'string')
+              ? String(creds.url || creds.baseUrl).trim()
+              : '';
+          if (credUrl) {
+            baseUrl = credUrl;
           }
         } catch { /* ignore */ }
 
@@ -1996,9 +2132,17 @@ export class UniversalChatModel implements INodeType {
         maxTokens?: number;
         topP?: number;
         topK?: number;
+        responseSchema?: string | Record<string, unknown>;
         thinking?: boolean;
+        thinkingMode?: 'adaptive' | 'enabled' | 'disabled';
+        effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
         thinkingBudget?: number;
+        includeThoughts?: boolean;
+        includeRequestDetailsInOutput?: boolean;
+        promptCaching?: 'disabled' | '5m' | '1h';
+        requestTimeoutMs?: number;
         baseUrl?: string;
+        customHeaders?: string | Record<string, unknown>;
         serverSideTools?: string[];
         enableWebSearch?: boolean;
         webSearchMaxUses?: number;
@@ -2008,9 +2152,70 @@ export class UniversalChatModel implements INodeType {
       const sharedOptions = resolveSharedModelOptions(this, opts);
 
       const maxTokens = opts.maxTokens ?? 8192;
+      const shouldIncludeThoughts = opts.includeThoughts === true;
 
-      let thinking: { type: 'enabled'; budget_tokens: number } | undefined;
-      if (opts.thinking === true) {
+      // Structured Output Schema (native output_config.format)
+      let responseSchema: Record<string, unknown> | undefined;
+      if (typeof opts.responseSchema === 'string' && opts.responseSchema.trim().length > 0) {
+        try {
+          const parsedSchema = JSON.parse(opts.responseSchema) as unknown;
+          if (
+            parsedSchema === null ||
+            typeof parsedSchema !== 'object' ||
+            Array.isArray(parsedSchema)
+          ) {
+            throw new Error('the schema root must be a JSON object');
+          }
+          responseSchema = parsedSchema as Record<string, unknown>;
+        } catch (error) {
+          throw new Error(`Invalid JSON in Structured Output Schema: ${(error as Error).message}`);
+        }
+      } else if (
+        opts.responseSchema !== null &&
+        typeof opts.responseSchema === 'object' &&
+        !Array.isArray(opts.responseSchema)
+      ) {
+        responseSchema = opts.responseSchema;
+      }
+
+      // Resolve Thinking Mode (supporting legacy boolean `thinking: true`)
+      let resolvedThinkingMode: 'adaptive' | 'enabled' | 'disabled' | undefined =
+        opts.thinkingMode;
+      if (resolvedThinkingMode === undefined) {
+        if (opts.thinking === true || opts.thinkingBudget !== undefined) {
+          resolvedThinkingMode = 'enabled';
+        }
+      }
+
+      if (resolvedThinkingMode === 'adaptive' && opts.thinkingBudget !== undefined) {
+        throw new Error(
+          'Choose either Adaptive Thinking (with Effort) or Manual Thinking Budget, not both.',
+        );
+      }
+      if (resolvedThinkingMode === 'disabled' && opts.thinkingBudget !== undefined) {
+        throw new Error(
+          'Thinking Budget cannot be used when Thinking Mode is Disabled.',
+        );
+      }
+
+      let thinking:
+        | { type: 'adaptive'; display?: 'summarized' | 'omitted' }
+        | { type: 'enabled'; budget_tokens: number; display?: 'summarized' | 'omitted' }
+        | { type: 'disabled' }
+        | undefined;
+
+      if (resolvedThinkingMode === 'adaptive') {
+        if (opts.temperature !== undefined && opts.temperature !== 1.0) {
+          throw new Error('When Extended / Adaptive Thinking is enabled, Anthropic requires Temperature to be 1.0.');
+        }
+        if (opts.topP !== undefined || opts.topK !== undefined) {
+          throw new Error('Top P and Top K are not supported by Anthropic when Thinking is enabled.');
+        }
+        thinking = {
+          type: 'adaptive',
+          ...(shouldIncludeThoughts ? { display: 'summarized' } : {}),
+        };
+      } else if (resolvedThinkingMode === 'enabled') {
         const budget = opts.thinkingBudget ?? 2048;
         if (budget < 1024) {
           throw new Error('Thinking Budget must be at least 1024 tokens.');
@@ -2018,17 +2223,77 @@ export class UniversalChatModel implements INodeType {
         if (maxTokens <= budget) {
           throw new Error(`Max Output Tokens (${maxTokens}) must be greater than Thinking Budget (${budget}).`);
         }
-        thinking = {
-          type: 'enabled',
-          budget_tokens: budget,
-        };
         if (opts.temperature !== undefined && opts.temperature !== 1.0) {
           throw new Error('When Extended / Adaptive Thinking is enabled, Anthropic requires Temperature to be 1.0.');
         }
+        if (opts.topP !== undefined || opts.topK !== undefined) {
+          throw new Error('Top P and Top K are not supported by Anthropic when Thinking is enabled.');
+        }
+        thinking = {
+          type: 'enabled',
+          budget_tokens: budget,
+          ...(shouldIncludeThoughts ? { display: 'summarized' } : {}),
+        };
+      } else if (resolvedThinkingMode === 'disabled') {
+        thinking = { type: 'disabled' };
       }
+
+      const outputConfig: Record<string, unknown> = {};
+      if (typeof opts.effort === 'string' && opts.effort.trim().length > 0) {
+        outputConfig.effort = opts.effort.trim();
+      }
+      if (responseSchema !== undefined) {
+        outputConfig.format = {
+          type: 'json_schema',
+          schema: normalizeAnthropicJsonSchema(responseSchema),
+        };
+      }
+
+      let parsedHeaders: Record<string, string> | undefined;
+      if (typeof opts.customHeaders === 'string' && opts.customHeaders.trim().length > 0) {
+        try {
+          const rawHeaders = JSON.parse(opts.customHeaders) as unknown;
+          if (
+            rawHeaders === null ||
+            typeof rawHeaders !== 'object' ||
+            Array.isArray(rawHeaders)
+          ) {
+            throw new Error('custom headers must be a JSON object');
+          }
+          parsedHeaders = Object.fromEntries(
+            Object.entries(rawHeaders as Record<string, unknown>).map(([k, v]) => [
+              k,
+              String(v),
+            ]),
+          );
+        } catch (error) {
+          throw new Error(`Invalid JSON in Custom Headers: ${(error as Error).message}`);
+        }
+      } else if (
+        opts.customHeaders !== null &&
+        typeof opts.customHeaders === 'object' &&
+        !Array.isArray(opts.customHeaders)
+      ) {
+        parsedHeaders = Object.fromEntries(
+          Object.entries(opts.customHeaders).map(([k, v]) => [k, String(v)]),
+        );
+      }
+
+      const cacheControl =
+        opts.promptCaching === '5m' || opts.promptCaching === '1h'
+          ? { type: 'ephemeral' as const, ttl: opts.promptCaching }
+          : undefined;
 
       let finalBaseUrl = (opts.baseUrl && opts.baseUrl.trim()) || credBaseUrl || undefined;
       if (finalBaseUrl) finalBaseUrl = finalBaseUrl.replace(/\/+$/, '');
+
+      const clientOptions: Record<string, unknown> = {};
+      if (finalBaseUrl) {
+        clientOptions.baseURL = finalBaseUrl;
+      }
+      if (parsedHeaders && Object.keys(parsedHeaders).length > 0) {
+        clientOptions.defaultHeaders = parsedHeaders;
+      }
 
       const modelOptions: any = {
         apiKey: anthropicApiKey,
@@ -2037,10 +2302,18 @@ export class UniversalChatModel implements INodeType {
         maxTokens,
         callbacks: [],
         maxRetries: 0,
+        includeThoughts: shouldIncludeThoughts,
+        includeRequestDetailsInOutput: opts.includeRequestDetailsInOutput === true,
+        requestTimeoutMs: opts.requestTimeoutMs ?? 60_000,
       };
       if (finalBaseUrl) {
         modelOptions.anthropicApiUrl = finalBaseUrl;
-        modelOptions.clientOptions = { baseURL: finalBaseUrl };
+      }
+      if (Object.keys(clientOptions).length > 0) {
+        modelOptions.clientOptions = clientOptions;
+      }
+      if (cacheControl) {
+        modelOptions.cacheControl = cacheControl;
       }
       if (opts.temperature !== undefined) {
         modelOptions.temperature = opts.temperature;
@@ -2054,6 +2327,9 @@ export class UniversalChatModel implements INodeType {
       if (thinking) {
         modelOptions.thinking = thinking;
       }
+      if (Object.keys(outputConfig).length > 0) {
+        modelOptions.outputConfig = outputConfig;
+      }
 
       const usageReporter = await createUsageReporter(
         this,
@@ -2065,8 +2341,9 @@ export class UniversalChatModel implements INodeType {
         new UniversalChatModelTracing(
           this,
           'anthropic',
-          opts.thinking === true,
-          sharedOptions.includeTokenUsageInAgentOutput === true,
+          shouldIncludeThoughts,
+          sharedOptions.includeTokenUsageInAgentOutput === true ||
+            opts.includeRequestDetailsInOutput === true,
           sharedOptions.includeIntermediateStepsInOutput === true,
           usageReporter,
           sharedOptions.failOnReporterError === true,
@@ -2100,10 +2377,17 @@ export class UniversalChatModel implements INodeType {
             }
           : undefined;
 
-      const { AnthropicChatModel } = require('./AnthropicChatModel') as {
+      const { AnthropicChatModel, formatAnthropicUsage } = require('./AnthropicChatModel') as {
         AnthropicChatModel: typeof AnthropicChatModelType;
+        formatAnthropicUsage: (usage: AnthropicUsageMetadata) => string;
       };
-      let model: BaseChatModel = new AnthropicChatModel(modelOptions, serverToolsOptions);
+      let model: BaseChatModel = new AnthropicChatModel(
+        modelOptions,
+        serverToolsOptions,
+        (usage) => {
+          this.logAiEvent('ai-tokens-usage' as any, formatAnthropicUsage(usage));
+        },
+      );
       model = applySystemMessage(model, sharedOptions.systemMessage ?? '');
 
       return {

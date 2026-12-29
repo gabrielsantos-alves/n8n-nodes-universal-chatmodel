@@ -5886,10 +5886,39 @@ test('Anthropic provider properties and defaults are configured properly', () =>
   assert.equal(nested.temperature.default, 1.0);
   assert.equal(nested.maxTokens.default, 8192);
   assert.equal(nested.maxTokens.typeOptions.minValue, 1);
-  assert.equal(nested.thinking.default, false);
+  assert.ok(nested.responseSchema);
+  assert.deepEqual(JSON.parse(nested.responseSchema.default), {
+    type: 'object',
+    properties: {
+      message: { type: 'string' },
+    },
+    additionalProperties: false,
+    required: ['message'],
+  });
+  assert.equal(nested.thinkingMode.default, 'adaptive');
+  assert.deepEqual(
+    nested.thinkingMode.options.map((opt) => opt.value),
+    ['adaptive', 'enabled', 'disabled'],
+  );
+  assert.equal(nested.effort.default, 'medium');
+  assert.deepEqual(
+    nested.effort.options.map((opt) => opt.value),
+    ['low', 'medium', 'high', 'xhigh', 'max'],
+  );
   assert.equal(nested.thinkingBudget.default, 2048);
   assert.equal(nested.thinkingBudget.typeOptions.minValue, 1024);
+  assert.equal(nested.includeThoughts.default, false);
+  assert.equal(nested.includeRequestDetailsInOutput.default, false);
+  assert.equal(nested.promptCaching.default, '5m');
+  assert.deepEqual(
+    nested.promptCaching.options.map((opt) => opt.value),
+    ['disabled', '5m', '1h'],
+  );
+  assert.equal(nested.requestTimeoutMs.default, 60000);
+  assert.equal(nested.requestTimeoutMs.typeOptions.minValue, 0);
+  assert.equal(nested.requestTimeoutMs.typeOptions.maxValue, 900000);
   assert.equal(nested.baseUrl.default, '');
+  assert.equal(nested.customHeaders.default, '');
 });
 
 test('getAnthropicModels returns static fallback models without credentials and queries Anthropic API when credentials exist', async () => {
@@ -6929,6 +6958,1061 @@ test('GeminiChatModel generateContentStream sends includeServerSideToolInvocatio
     assert.ok(capturedRequest.tools.some((t) => t && 'functionDeclarations' in t));
     assert.ok(capturedRequest.toolConfig);
     assert.equal(capturedRequest.toolConfig.includeServerSideToolInvocations, true);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('getAnthropicModels supports creds.url from native n8n anthropicApi credential', async () => {
+  const modelNode = new UniversalChatModel();
+  let capturedUrl;
+  const models = await modelNode.methods.loadOptions.getAnthropicModels.call({
+    async getCredentials() {
+      return {
+        apiKey: 'sk-ant-gateway-key',
+        url: 'https://ai-gateway.internal/',
+      };
+    },
+    helpers: {
+      async httpRequest(options) {
+        capturedUrl = options.url;
+        return {
+          data: [{ id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6' }],
+        };
+      },
+    },
+  });
+
+  assert.equal(capturedUrl, 'https://ai-gateway.internal/v1/models');
+  assert.equal(models[0].value, 'claude-sonnet-4-6');
+});
+
+test('Anthropic Structured Output Schema is parsed, normalizes missing additionalProperties, preserves enum, and sends output_config.format', async () => {
+  const originalFetch = global.fetch;
+  let capturedBody;
+  global.fetch = async (request, init) => {
+    capturedBody = await readFetchJson(request, init);
+    return new Response(
+      JSON.stringify({
+        id: 'msg_structured_1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        stop_reason: 'end_turn',
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              status: 'approved',
+              nested: { reason: 'All checks passed' },
+            }),
+          },
+        ],
+        usage: {
+          input_tokens: 30,
+          output_tokens: 18,
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const schema = {
+    type: 'object',
+    properties: {
+      status: { type: 'string', enum: ['approved', 'rejected'] },
+      nested: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string' },
+        },
+        required: ['reason'],
+      },
+    },
+    required: ['status', 'nested'],
+  };
+
+  const parameters = {
+    provider: 'anthropic',
+    anthropicModel: 'claude-sonnet-4-6',
+    anthropicOptions: {
+      responseSchema: JSON.stringify(schema),
+    },
+  };
+  const context = {
+    getNodeParameter(name, _itemIndex, fallback) {
+      return parameters[name] ?? fallback;
+    },
+    async getCredentials() {
+      return { apiKey: 'sk-ant-test' };
+    },
+    getNode() {
+      return { name: 'Universal Chat Model', parameters };
+    },
+    addInputData() {
+      return { index: 0 };
+    },
+    addOutputData() {},
+    getNextRunIndex() {
+      return 0;
+    },
+    logAiEvent() {},
+  };
+
+  try {
+    const supplied = await new UniversalChatModel().supplyData.call(context, 0);
+    const params = supplied.response.invocationParams({});
+    assert.deepEqual(params.output_config, {
+      format: {
+        type: 'json_schema',
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            status: { type: 'string', enum: ['approved', 'rejected'] },
+            nested: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                reason: { type: 'string' },
+              },
+              required: ['reason'],
+            },
+          },
+          required: ['status', 'nested'],
+        },
+      },
+    });
+
+    const response = await supplied.response.invoke('Avalie o pedido');
+    assert.equal(capturedBody.output_config.format.type, 'json_schema');
+    assert.deepEqual(
+      capturedBody.output_config.format.schema.properties.status.enum,
+      ['approved', 'rejected'],
+    );
+    assert.equal(capturedBody.output_config.format.schema.additionalProperties, false);
+    assert.equal(
+      capturedBody.output_config.format.schema.properties.nested.additionalProperties,
+      false,
+    );
+    assert.deepEqual(JSON.parse(response.text), {
+      status: 'approved',
+      nested: { reason: 'All checks passed' },
+    });
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('Anthropic Structured Output Schema rejects invalid JSON and non-object root before making a request', async () => {
+  const makeContext = (responseSchema) => {
+    const parameters = {
+      provider: 'anthropic',
+      anthropicModel: 'claude-sonnet-4-6',
+      anthropicOptions: { responseSchema },
+    };
+    return {
+      getNodeParameter(name, _itemIndex, fallback) {
+        return parameters[name] ?? fallback;
+      },
+      async getCredentials() {
+        return { apiKey: 'sk-ant-test' };
+      },
+      getNode() {
+        return { name: 'Universal Chat Model', parameters };
+      },
+      logAiEvent() {},
+    };
+  };
+
+  await assert.rejects(
+    () => new UniversalChatModel().supplyData.call(makeContext('{"type":"object"'), 0),
+    /Invalid JSON in Structured Output Schema/,
+  );
+
+  await assert.rejects(
+    () => new UniversalChatModel().supplyData.call(makeContext('["not-an-object"]'), 0),
+    /Invalid JSON in Structured Output Schema: the schema root must be a JSON object/,
+  );
+});
+
+test('Anthropic Thinking Mode, Effort levels, Include Thoughts, and validation rules work properly', async () => {
+  const makeContext = (anthropicOptions, model = 'claude-opus-4-7') => {
+    const parameters = {
+      provider: 'anthropic',
+      anthropicModel: model,
+      anthropicOptions,
+    };
+    return {
+      getNodeParameter(name, _itemIndex, fallback) {
+        return parameters[name] ?? fallback;
+      },
+      async getCredentials() {
+        return { apiKey: 'sk-ant-test' };
+      },
+      getNode() {
+        return { name: 'Universal Chat Model', parameters };
+      },
+      addInputData() {
+        return { index: 0 };
+      },
+      addOutputData() {},
+      getNextRunIndex() {
+        return 0;
+      },
+      logAiEvent() {},
+    };
+  };
+
+  // Adaptive thinking + high effort without Include Thoughts omits display: 'summarized'
+  const adaptiveHidden = await new UniversalChatModel().supplyData.call(
+    makeContext({ thinkingMode: 'adaptive', effort: 'high' }),
+    0,
+  );
+  const adaptiveHiddenParams = adaptiveHidden.response.invocationParams({});
+  assert.deepEqual(adaptiveHiddenParams.thinking, { type: 'adaptive' });
+  assert.deepEqual(adaptiveHiddenParams.output_config, { effort: 'high' });
+
+  // Adaptive thinking + xhigh effort + Include Thoughts + Structured Output combined
+  const schema = {
+    type: 'object',
+    properties: { answer: { type: 'string' } },
+    additionalProperties: false,
+    required: ['answer'],
+  };
+  const adaptiveWithThoughtsAndSchema = await new UniversalChatModel().supplyData.call(
+    makeContext({
+      thinkingMode: 'adaptive',
+      effort: 'xhigh',
+      includeThoughts: true,
+      responseSchema: JSON.stringify(schema),
+    }),
+    0,
+  );
+  const combinedParams = adaptiveWithThoughtsAndSchema.response.invocationParams({});
+  assert.deepEqual(combinedParams.thinking, {
+    type: 'adaptive',
+    display: 'summarized',
+  });
+  assert.deepEqual(combinedParams.output_config, {
+    effort: 'xhigh',
+    format: { type: 'json_schema', schema },
+  });
+
+  // Standalone effort (without explicit thinkingMode) omits thinking and sends output_config.effort
+  const standaloneEffort = await new UniversalChatModel().supplyData.call(
+    makeContext({ effort: 'low' }, 'claude-sonnet-4-6'),
+    0,
+  );
+  const standaloneParams = standaloneEffort.response.invocationParams({});
+  assert.equal(standaloneParams.thinking, undefined);
+  assert.deepEqual(standaloneParams.output_config, { effort: 'low' });
+
+  // Manual budget mode with Include Thoughts
+  const manualBudget = await new UniversalChatModel().supplyData.call(
+    makeContext(
+      {
+        thinkingMode: 'enabled',
+        thinkingBudget: 3000,
+        maxTokens: 8192,
+        includeThoughts: true,
+      },
+      'claude-sonnet-4-5-20250929',
+    ),
+    0,
+  );
+  assert.deepEqual(manualBudget.response.invocationParams({}).thinking, {
+    type: 'enabled',
+    budget_tokens: 3000,
+    display: 'summarized',
+  });
+
+  // Disabled thinking mode explicitly sends { type: 'disabled' }
+  const disabledThinking = await new UniversalChatModel().supplyData.call(
+    makeContext({ thinkingMode: 'disabled' }, 'claude-sonnet-4-6'),
+    0,
+  );
+  assert.deepEqual(disabledThinking.response.invocationParams({}).thinking, {
+    type: 'disabled',
+  });
+
+  // Conflicts and invalid sampling combinations are rejected cleanly
+  await assert.rejects(
+    () =>
+      new UniversalChatModel().supplyData.call(
+        makeContext({ thinkingMode: 'adaptive', thinkingBudget: 2048 }),
+        0,
+      ),
+    /Choose either Adaptive Thinking .* or Manual Thinking Budget, not both/,
+  );
+  await assert.rejects(
+    () =>
+      new UniversalChatModel().supplyData.call(
+        makeContext({ thinkingMode: 'disabled', thinkingBudget: 2048 }),
+        0,
+      ),
+    /Thinking Budget cannot be used when Thinking Mode is Disabled/,
+  );
+  await assert.rejects(
+    () =>
+      new UniversalChatModel().supplyData.call(
+        makeContext({ thinkingMode: 'adaptive', temperature: 0.5 }),
+        0,
+      ),
+    /Anthropic requires Temperature to be 1.0/,
+  );
+  await assert.rejects(
+    () =>
+      new UniversalChatModel().supplyData.call(
+        makeContext({ thinkingMode: 'adaptive', topP: 0.9 }),
+        0,
+      ),
+    /Top P and Top K are not supported by Anthropic when Thinking is enabled/,
+  );
+});
+
+test('Anthropic request diagnostics, token usage, raw usageMetadata, thoughts privacy, and structured output work end-to-end in AI Agent', async () => {
+  const originalFetch = global.fetch;
+  const sentBodies = [];
+  const rawUsage = {
+    input_tokens: 100,
+    cache_creation_input_tokens: 20,
+    cache_read_input_tokens: 40,
+    output_tokens: 50,
+    output_tokens_details: {
+      thinking_tokens: 18,
+    },
+    server_tool_use: {
+      web_search_requests: 1,
+    },
+    service_tier: 'standard',
+    inference_geo: 'us',
+  };
+  const structuredPayload = {
+    output: 'Resposta final estruturada',
+    categoria: 'suporte',
+    prioridade: 'alta',
+  };
+
+  global.fetch = async (request, init) => {
+    sentBodies.push(await readFetchJson(request, init));
+    return new Response(
+      JSON.stringify({
+        id: `msg_diag_${sentBodies.length}`,
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        content: [
+          {
+            type: 'thinking',
+            thinking: 'Raciocínio interno confidencial',
+            signature: 'sig_abc123',
+          },
+          {
+            type: 'text',
+            text: JSON.stringify(structuredPayload),
+          },
+        ],
+        usage: rawUsage,
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const fixture = join(
+    __dirname,
+    'fixtures',
+    'n8n-nodes-langchain',
+    'dist',
+    'nodes',
+    'agents',
+    'Agent',
+    'V2',
+    'AgentV2.node.cjs',
+  );
+  const { AgentV2 } = require(fixture);
+  installAgentOutputBridge();
+
+  const runWithOptions = async (anthropicOptions) => {
+    const loggedEvents = [];
+    const reports = [];
+    const parameters = {
+      provider: 'anthropic',
+      anthropicModel: 'claude-sonnet-4-6',
+      anthropicOptions,
+    };
+    const context = {
+      getNodeParameter(name, _itemIndex, fallback) {
+        return parameters[name] ?? fallback;
+      },
+      async getCredentials() {
+        return { apiKey: 'sk-ant-test' };
+      },
+      getNode() {
+        return { name: 'Universal Chat Model', parameters };
+      },
+      getParentNodes() {
+        return anthropicOptions.usageReporter?.settings?.enabled
+          ? [{ name: 'Usage Monitor' }]
+          : [];
+      },
+      async getInputConnectionData() {
+        return {
+          async invoke(payload) {
+            reports.push(structuredClone(payload));
+          },
+        };
+      },
+      getWorkflow() {
+        return { id: 'wf-anthropic', name: 'Anthropic Agent' };
+      },
+      getExecutionId() {
+        return 'exec-anthropic';
+      },
+      addInputData() {
+        return { index: 0 };
+      },
+      addOutputData() {},
+      getNextRunIndex() {
+        return 0;
+      },
+      logAiEvent(eventName, msg) {
+        loggedEvents.push({ eventName, msg });
+      },
+      logger: { warn() {} },
+    };
+
+    const supplied = await new UniversalChatModel().supplyData.call(context, 0);
+    const agent = new AgentV2();
+    agent.run = async () => {
+      const first = await supplied.response.invoke('primeiro prompt');
+      const second = await supplied.response.invoke('segundo prompt');
+      return [[{ json: { output: second.text || first.text } }]];
+    };
+    const output = (await agent.execute())[0][0].json;
+    return { output, loggedEvents, reports };
+  };
+
+  try {
+    // 1. Request details ON, Include Thoughts OFF
+    const hiddenThoughtsRun = await runWithOptions({
+      thinkingMode: 'adaptive',
+      effort: 'high',
+      includeThoughts: false,
+      includeRequestDetailsInOutput: true,
+      responseSchema: JSON.stringify({
+        type: 'object',
+        properties: {
+          output: { type: 'string' },
+          categoria: { type: 'string' },
+          prioridade: { type: 'string' },
+        },
+        required: ['output', 'categoria', 'prioridade'],
+      }),
+    });
+
+    const out1 = hiddenThoughtsRun.output;
+    assert.equal(out1.output, 'Resposta final estruturada');
+    assert.equal(out1.categoria, 'suporte');
+    assert.equal(out1.prioridade, 'alta');
+    assert.equal(out1.thoughts, undefined, 'Thoughts must stay hidden when includeThoughts is false');
+    assert.equal(out1.modelCalls, 2);
+    assert.equal(out1.tokenUsage.inputTokens, 320);
+    assert.equal(out1.tokenUsage.cachedTokens, 80);
+    assert.equal(out1.tokenUsage.inputUncachedTokens, 240);
+    assert.equal(out1.tokenUsage.thoughtsTokens, 36);
+    assert.equal(out1.tokenUsage.outputTokens, 64);
+    assert.equal(out1.tokenUsage.totalTokens, 420);
+    assert.deepEqual(out1.usageMetadata, rawUsage);
+    assert.equal(out1.anthropic.model, 'claude-sonnet-4-6');
+    assert.equal(out1.anthropic.service_tier, 'standard');
+    assert.equal(out1.anthropic.inference_geo, 'us');
+    assert.deepEqual(out1.anthropic.server_tool_use, { web_search_requests: 1 });
+    assert.equal(out1.anthropicRequests.length, 2);
+    assert.equal(out1.anthropicRequests[0].call, 1);
+    assert.equal(out1.anthropicRequests[0].requestNumber, 1);
+    assert.equal(out1.anthropicRequests[0].model, 'claude-sonnet-4-6');
+    assert.deepEqual(out1.anthropicRequests[0].usageMetadata, rawUsage);
+    assert.equal(out1.anthropicRequests[0].request.output_config.effort, 'high');
+    assert.equal(out1.anthropicRequests[0].request.output_config.format.type, 'json_schema');
+    assert.equal(
+      out1.anthropicRequests[0].response.content.some((b) => b.type === 'thinking'),
+      false,
+      'Thinking block must be stripped from diagnostic response when includeThoughts is false',
+    );
+    assert.equal(hiddenThoughtsRun.loggedEvents.length, 2);
+    assert.match(hiddenThoughtsRun.loggedEvents[0].msg, /Input: 160/);
+    assert.match(hiddenThoughtsRun.loggedEvents[0].msg, /Thoughts: 18/);
+
+    // 2. Request details ON, Include Thoughts ON
+    const visibleThoughtsRun = await runWithOptions({
+      thinkingMode: 'adaptive',
+      effort: 'high',
+      includeThoughts: true,
+      includeRequestDetailsInOutput: true,
+    });
+    const out2 = visibleThoughtsRun.output;
+    assert.ok(Array.isArray(out2.thoughts) && out2.thoughts.length === 1);
+    assert.equal(out2.thoughts[0].thinking, 'Raciocínio interno confidencial');
+    assert.equal(
+      out2.anthropicRequests[0].response.content.some((b) => b.type === 'thinking'),
+      true,
+    );
+
+    // 3. Default clean output (both visibility options OFF), Usage Reporter still receives full usage
+    const cleanRun = await runWithOptions({
+      thinkingMode: 'adaptive',
+      effort: 'medium',
+      usageReporter: { settings: { enabled: true } },
+    });
+    const out3 = cleanRun.output;
+    assert.equal(out3.tokenUsage, undefined);
+    assert.equal(out3.usageMetadata, undefined);
+    assert.equal(out3.anthropic, undefined);
+    assert.equal(out3.anthropicRequests, undefined);
+    assert.equal(out3.modelCalls, undefined);
+    assert.equal(out3.modelResponses, undefined);
+    assert.equal(out3.thoughts, undefined);
+    assert.equal(cleanRun.reports.length, 2);
+    assert.equal(cleanRun.reports[0].input_token, 160);
+    assert.equal(cleanRun.reports[0].cached_token, 40);
+    assert.equal(cleanRun.reports[0].output_token, 32);
+    assert.equal(cleanRun.reports[0].thoughts_token, 18);
+    assert.equal(cleanRun.reports[0].total_token, 210);
+    const parsedDump = JSON.parse(cleanRun.reports[0].dump);
+    assert.deepEqual(parsedDump.usageMetadata, rawUsage);
+    assert.equal(parsedDump.anthropic.model, 'claude-sonnet-4-6');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('Anthropic streaming captures request details, merges SSE usage accurately, and redacts thinking deltas when includeThoughts is false', async () => {
+  const originalFetch = global.fetch;
+  const sseEvents = [
+    {
+      type: 'message_start',
+      message: {
+        id: 'msg_stream_1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: {
+          input_tokens: 80,
+          cache_creation_input_tokens: 10,
+          cache_read_input_tokens: 30,
+          output_tokens: 2,
+          service_tier: 'standard',
+        },
+      },
+    },
+    {
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'thinking', thinking: '' },
+    },
+    {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'thinking_delta', thinking: 'Pensamento secreto' },
+    },
+    {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'signature_delta', signature: 'sig_stream' },
+    },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'content_block_start',
+      index: 1,
+      content_block: { type: 'text', text: '' },
+    },
+    {
+      type: 'content_block_delta',
+      index: 1,
+      delta: { type: 'text_delta', text: 'Resposta via streaming' },
+    },
+    { type: 'content_block_stop', index: 1 },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn', stop_sequence: null },
+      usage: {
+        input_tokens: null,
+        cache_creation_input_tokens: null,
+        cache_read_input_tokens: null,
+        output_tokens: 25,
+        output_tokens_details: { thinking_tokens: 9 },
+      },
+    },
+    { type: 'message_stop' },
+  ];
+  const sseBody = sseEvents
+    .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+    .join('');
+
+  global.fetch = async () =>
+    new Response(sseBody, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+
+  const parameters = {
+    provider: 'anthropic',
+    anthropicModel: 'claude-sonnet-4-6',
+    anthropicOptions: {
+      thinkingMode: 'adaptive',
+      effort: 'high',
+      includeThoughts: false,
+      includeRequestDetailsInOutput: true,
+    },
+  };
+  const context = {
+    getNodeParameter(name, _itemIndex, fallback) {
+      return parameters[name] ?? fallback;
+    },
+    async getCredentials() {
+      return { apiKey: 'sk-ant-test' };
+    },
+    getNode() {
+      return { name: 'Universal Chat Model', parameters };
+    },
+    addInputData() {
+      return { index: 0 };
+    },
+    addOutputData() {},
+    getNextRunIndex() {
+      return 0;
+    },
+    logAiEvent() {},
+  };
+
+  const fixture = join(
+    __dirname,
+    'fixtures',
+    'n8n-nodes-langchain',
+    'dist',
+    'nodes',
+    'agents',
+    'Agent',
+    'V2',
+    'AgentV2.node.cjs',
+  );
+  const { AgentV2 } = require(fixture);
+  installAgentOutputBridge();
+
+  try {
+    const supplied = await new UniversalChatModel().supplyData.call(context, 0);
+    const agent = new AgentV2();
+    agent.run = async () => {
+      let text = '';
+      for await (const chunk of await supplied.response.stream('teste stream')) {
+        if (typeof chunk.text === 'string') text += chunk.text;
+      }
+      return [[{ json: { output: text || 'Resposta via streaming' } }]];
+    };
+
+    const output = (await agent.execute())[0][0].json;
+    assert.equal(output.tokenUsage.inputTokens, 120);
+    assert.equal(output.tokenUsage.cachedTokens, 30);
+    assert.equal(output.tokenUsage.inputUncachedTokens, 90);
+    assert.equal(output.tokenUsage.thoughtsTokens, 9);
+    assert.equal(output.tokenUsage.outputTokens, 16);
+    assert.equal(output.tokenUsage.totalTokens, 145);
+    assert.equal(output.usageMetadata.output_tokens, 25);
+    assert.equal(output.usageMetadata.output_tokens_details.thinking_tokens, 9);
+    assert.equal(output.thoughts, undefined);
+    assert.equal(output.anthropicRequests.length, 1);
+    assert.equal(output.anthropicRequests[0].request.stream, true);
+    assert.ok(Array.isArray(output.anthropicRequests[0].responseChunks));
+    assert.equal(
+      output.anthropicRequests[0].responseChunks.some(
+        (ev) =>
+          ev.delta?.type === 'thinking_delta' ||
+          ev.delta?.type === 'signature_delta' ||
+          ev.content_block?.type === 'thinking',
+      ),
+      false,
+      'Streaming diagnostics must omit thinking events when includeThoughts is false',
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('AI Agent V3 preserves anthropicRequests across tool-call iterations', async () => {
+  const fixture = join(
+    __dirname,
+    'fixtures',
+    'n8n-nodes-langchain',
+    'dist',
+    'nodes',
+    'agents',
+    'Agent',
+    'V3',
+    'AgentV3.node.cjs',
+  );
+  const { AgentV3 } = require(fixture);
+  installAgentOutputBridge();
+
+  const agent = new AgentV3();
+  agent.run = async (response) => {
+    recordAgentModelMetadata({
+      includeTokenUsageInAgentOutput: true,
+      anthropic: { model: 'claude-sonnet-4-6', stop_reason: 'end_turn' },
+      anthropicRequests: [
+        {
+          model: 'claude-sonnet-4-6',
+          request: {
+            messages: [
+              { role: 'user', content: response ? 'after tool' : 'before tool' },
+            ],
+          },
+          usageMetadata: { input_tokens: 15, output_tokens: 5 },
+        },
+      ],
+      tokenUsage: {
+        inputTokens: 15,
+        inputUncachedTokens: 15,
+        outputTokens: 5,
+        cachedTokens: 0,
+        toolUsePromptTokens: 0,
+        thoughtsTokens: 0,
+        totalTokens: 20,
+      },
+    });
+
+    if (!response) {
+      return {
+        actions: [{ nodeName: 'Tool' }],
+        metadata: { iterationCount: 1 },
+      };
+    }
+
+    return [[{ json: { output: 'Resposta Anthropic V3' } }]];
+  };
+
+  const request = await agent.execute();
+  assert.equal(request.metadata.universalChatModel.calls.length, 1);
+
+  const result = await agent.execute({ metadata: request.metadata });
+  const output = result[0][0].json;
+
+  assert.equal(output.output, 'Resposta Anthropic V3');
+  assert.equal(output.modelCalls, 2);
+  assert.equal(output.tokenUsage.inputTokens, 30);
+  assert.equal(output.tokenUsage.outputTokens, 10);
+  assert.equal(output.anthropic.model, 'claude-sonnet-4-6');
+  assert.deepEqual(
+    output.anthropicRequests.map((detail) => ({
+      call: detail.call,
+      requestNumber: detail.requestNumber,
+      prompt: detail.request.messages[0].content,
+    })),
+    [
+      { call: 1, requestNumber: 1, prompt: 'before tool' },
+      { call: 2, requestNumber: 1, prompt: 'after tool' },
+    ],
+  );
+});
+
+test('Anthropic Prompt Caching sends top-level cache_control with 5m or 1h TTL and omits when disabled', async () => {
+  const originalFetch = global.fetch;
+  const sentBodies = [];
+  global.fetch = async (request, init) => {
+    sentBodies.push(await readFetchJson(request, init));
+    return new Response(
+      JSON.stringify({
+        id: 'msg_cache_1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Cached ok' }],
+        usage: {
+          input_tokens: 10,
+          cache_creation_input_tokens: 500,
+          cache_read_input_tokens: 0,
+          output_tokens: 5,
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const makeContext = (anthropicOptions) => {
+    const parameters = {
+      provider: 'anthropic',
+      anthropicModel: 'claude-sonnet-4-6',
+      anthropicOptions,
+    };
+    return {
+      getNodeParameter(name, _idx, fallback) {
+        return parameters[name] ?? fallback;
+      },
+      async getCredentials() {
+        return { apiKey: 'sk-ant-test' };
+      },
+      getNode() {
+        return { name: 'Universal Chat Model', parameters };
+      },
+      addInputData() {
+        return { index: 0 };
+      },
+      addOutputData() {},
+      getNextRunIndex() {
+        return 0;
+      },
+      logAiEvent() {},
+    };
+  };
+
+  try {
+    const model5m = await new UniversalChatModel().supplyData.call(
+      makeContext({ promptCaching: '5m' }),
+      0,
+    );
+    assert.deepEqual(model5m.response.invocationParams({}).cache_control, {
+      type: 'ephemeral',
+      ttl: '5m',
+    });
+    await model5m.response.invoke('Teste cache 5m');
+    assert.deepEqual(sentBodies[0].cache_control, {
+      type: 'ephemeral',
+      ttl: '5m',
+    });
+
+    const model1h = await new UniversalChatModel().supplyData.call(
+      makeContext({ promptCaching: '1h' }),
+      0,
+    );
+    assert.deepEqual(model1h.response.invocationParams({}).cache_control, {
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+    await model1h.response.invoke('Teste cache 1h');
+    assert.deepEqual(sentBodies[1].cache_control, {
+      type: 'ephemeral',
+      ttl: '1h',
+    });
+
+    const modelDisabled = await new UniversalChatModel().supplyData.call(
+      makeContext({ promptCaching: 'disabled' }),
+      0,
+    );
+    assert.equal(modelDisabled.response.invocationParams({}).cache_control, undefined);
+    await modelDisabled.response.invoke('Teste sem cache');
+    assert.equal(sentBodies[2].cache_control, undefined);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('Anthropic Custom Headers are forwarded on HTTP requests alongside Base URL and validate JSON', async () => {
+  const originalFetch = global.fetch;
+  let capturedUrl;
+  let capturedHeaders;
+  global.fetch = async (request, init) => {
+    capturedUrl = typeof request === 'string' ? request : request.url;
+    const rawHeaders = init?.headers ?? (request && request.headers);
+    if (rawHeaders instanceof Headers) {
+      capturedHeaders = Object.fromEntries(rawHeaders.entries());
+    } else if (rawHeaders && typeof rawHeaders === 'object') {
+      capturedHeaders = Object.fromEntries(
+        Object.entries(rawHeaders).map(([k, v]) => [k.toLowerCase(), String(v)]),
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        id: 'msg_hdr_1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Headers ok' }],
+        usage: { input_tokens: 12, output_tokens: 4 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const makeContext = (anthropicOptions) => {
+    const parameters = {
+      provider: 'anthropic',
+      anthropicModel: 'claude-sonnet-4-6',
+      anthropicOptions,
+    };
+    return {
+      getNodeParameter(name, _idx, fallback) {
+        return parameters[name] ?? fallback;
+      },
+      async getCredentials() {
+        return {
+          apiKey: 'sk-ant-gw-key',
+          url: 'https://agentgateway.internal',
+        };
+      },
+      getNode() {
+        return { name: 'Universal Chat Model', parameters };
+      },
+      addInputData() {
+        return { index: 0 };
+      },
+      addOutputData() {},
+      getNextRunIndex() {
+        return 0;
+      },
+      logAiEvent() {},
+    };
+  };
+
+  try {
+    const supplied = await new UniversalChatModel().supplyData.call(
+      makeContext({
+        customHeaders: JSON.stringify({
+          'X-Tenant-Id': 'finance-team',
+          'anthropic-beta': 'context-1m-2025-08-07',
+        }),
+      }),
+      0,
+    );
+    const response = await supplied.response.invoke('Teste headers');
+    assert.equal(response.text, 'Headers ok');
+    assert.equal(capturedUrl, 'https://agentgateway.internal/v1/messages');
+    assert.equal(capturedHeaders['x-tenant-id'], 'finance-team');
+    assert.equal(capturedHeaders['anthropic-beta'], 'context-1m-2025-08-07');
+
+    // Invalid JSON and non-object JSON are rejected before making any request
+    await assert.rejects(
+      () =>
+        new UniversalChatModel().supplyData.call(
+          makeContext({ customHeaders: '{"X-Tenant-Id":' }),
+          0,
+        ),
+      /Invalid JSON in Custom Headers/,
+    );
+    await assert.rejects(
+      () =>
+        new UniversalChatModel().supplyData.call(
+          makeContext({ customHeaders: '["not-an-object"]' }),
+          0,
+        ),
+      /Invalid JSON in Custom Headers: custom headers must be a JSON object/,
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('Anthropic request timeout is retryable and surfaces normalized timeout error when retries are disabled', async () => {
+  const originalFetch = global.fetch;
+  let attempts = 0;
+
+  global.fetch = async (_request, init) => {
+    attempts += 1;
+    if (attempts === 1) {
+      return await new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal?.aborted) {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+          return;
+        }
+        signal?.addEventListener(
+          'abort',
+          () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          },
+          { once: true },
+        );
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        id: 'msg_timeout_retry',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Recuperado apos timeout' }],
+        usage: { input_tokens: 15, output_tokens: 6 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const makeContext = (retryOnFail, requestTimeoutMs = 40) => {
+    const parameters = {
+      provider: 'anthropic',
+      anthropicModel: 'claude-sonnet-4-6',
+      anthropicOptions: { requestTimeoutMs },
+    };
+    return {
+      getNodeParameter(name, _idx, fallback) {
+        return parameters[name] ?? fallback;
+      },
+      async getCredentials() {
+        return { apiKey: 'sk-ant-test' };
+      },
+      getNode() {
+        return {
+          name: 'Universal Chat Model',
+          parameters,
+          retryOnFail,
+          maxTries: 2,
+          waitBetweenTries: 0,
+        };
+      },
+      addInputData() {
+        return { index: 0 };
+      },
+      addOutputData() {},
+      getNextRunIndex() {
+        return 0;
+      },
+      logAiEvent() {},
+    };
+  };
+
+  try {
+    // 1. With Retry On Fail enabled, timeout on attempt 1 retries and succeeds on attempt 2
+    const retryable = await new UniversalChatModel().supplyData.call(
+      makeContext(true, 40),
+      0,
+    );
+    const res = await retryable.response.invoke('Teste timeout com retry');
+    assert.equal(attempts, 2);
+    assert.equal(res.text, 'Recuperado apos timeout');
+
+    // 2. With Retry On Fail disabled, timeout rejects with normalized timeout error
+    attempts = 0;
+    const noRetry = await new UniversalChatModel().supplyData.call(
+      makeContext(false, 40),
+      0,
+    );
+    await assert.rejects(
+      () => noRetry.response.invoke('Teste timeout sem retry'),
+      (error) => {
+        assert.equal(error.normalizedModelError?.category, 'timeout');
+        assert.equal(error.normalizedModelError?.retryable, true);
+        assert.match(error.message, /timed out after 40 ms/);
+        return true;
+      },
+    );
+
+    // 3. requestTimeoutMs: 0 disables timeout and configures safe high SDK client timeout
+    const unlimited = await new UniversalChatModel().supplyData.call(
+      makeContext(false, 0),
+      0,
+    );
+    assert.equal(unlimited.response.clientOptions?.timeout, 3_600_000);
   } finally {
     global.fetch = originalFetch;
   }

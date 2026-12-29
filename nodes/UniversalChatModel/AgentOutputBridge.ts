@@ -20,6 +20,8 @@ export interface AgentModelCallMetadata {
   usageMetadata?: IDataObject;
   gemini?: IDataObject;
   geminiRequests?: IDataObject[];
+  anthropic?: IDataObject;
+  anthropicRequests?: IDataObject[];
   structuredOutput?: IDataObject;
 }
 
@@ -261,6 +263,15 @@ function buildAgentOutputMetadata(
         }))
       : [],
   );
+  const anthropicRequests = calls.flatMap((call, callIndex) =>
+    call.includeTokenUsageInAgentOutput === true && Array.isArray(call.anthropicRequests)
+      ? call.anthropicRequests.map((request, requestIndex) => ({
+          call: callIndex + 1,
+          requestNumber: requestIndex + 1,
+          ...cloneValue(request),
+        }))
+      : [],
+  );
 
   // Capturing metadata is always enabled internally so Usage Reporter and
   // tracing remain complete. Public Agent output, however, must stay clean
@@ -292,6 +303,9 @@ function buildAgentOutputMetadata(
         ...(call.includeTokenUsageInAgentOutput === true && call.gemini
           ? { gemini: cloneValue(call.gemini) }
           : {}),
+        ...(call.includeTokenUsageInAgentOutput === true && call.anthropic
+          ? { anthropic: cloneValue(call.anthropic) }
+          : {}),
         ...(call.structuredOutput
           ? { structuredOutput: cloneValue(call.structuredOutput) }
           : {}),
@@ -315,6 +329,12 @@ function buildAgentOutputMetadata(
       : {}),
     ...(geminiRequests.length > 0
       ? { geminiRequests: cloneValue(geminiRequests) as any[] }
+      : {}),
+    ...(exposeUsage && lastCall.anthropic
+      ? { anthropic: cloneValue(lastCall.anthropic) }
+      : {}),
+    ...(anthropicRequests.length > 0
+      ? { anthropicRequests: cloneValue(anthropicRequests) as any[] }
       : {}),
     ...(exposeUsage
       ? {

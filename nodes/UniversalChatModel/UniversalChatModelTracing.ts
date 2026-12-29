@@ -9,6 +9,10 @@ import {
 } from 'n8n-workflow';
 
 import type { GeminiRequestDetail, GeminiResponseMetadata, GeminiUsageMetadata } from './GeminiChatModel';
+import type {
+  AnthropicRequestDetail,
+  AnthropicResponseMetadata,
+} from './AnthropicChatModel';
 import { augmentAnthropicMessage } from './AnthropicMessageAugmenter';
 import { recordAgentModelMetadata } from './AgentOutputBridge';
 import {
@@ -30,6 +34,7 @@ export interface ModelUsageReportEvent {
   tokenUsage: UniversalTokenUsage;
   usageMetadata?: IDataObject;
   gemini?: IDataObject;
+  anthropic?: IDataObject;
 }
 
 export type ModelUsageReporter = (
@@ -155,6 +160,28 @@ function findGeminiMetadata(output: LLMResult): GeminiResponseMetadata | undefin
     : undefined;
 }
 
+function findAnthropicMetadata(
+  output: LLMResult,
+): AnthropicResponseMetadata | undefined {
+  const llmOutput = asRecord(output.llmOutput);
+  const directAnthropic = asRecord(llmOutput?.anthropic);
+  if (directAnthropic) return directAnthropic as AnthropicResponseMetadata;
+
+  for (const message of findMessages(output)) {
+    const responseMetadata = asRecord(message.response_metadata);
+    const anthropic = asRecord(responseMetadata?.anthropic);
+    if (anthropic) return anthropic as AnthropicResponseMetadata;
+
+    const additionalKwargs = asRecord(message.additional_kwargs);
+    const additionalAnthropic = asRecord(additionalKwargs?.anthropic);
+    if (additionalAnthropic) {
+      return additionalAnthropic as AnthropicResponseMetadata;
+    }
+  }
+
+  return undefined;
+}
+
 function findGrounding(output: LLMResult): IDataObject | undefined {
   const gemini = findGeminiMetadata(output);
   if (gemini?.grounding) return gemini.grounding as unknown as IDataObject;
@@ -212,9 +239,59 @@ function findNormalizedUsage(output: LLMResult): Record<string, any> | undefined
 
 export function normalizeTokenUsage(output: LLMResult): UniversalTokenUsage {
   const geminiUsage = findGeminiMetadata(output)?.usageMetadata;
+  const anthropicUsage = !geminiUsage
+    ? findAnthropicMetadata(output)?.usage
+    : undefined;
   const normalized = findNormalizedUsage(output);
   const normalizedInputDetails = asRecord(normalized?.input_token_details);
   const normalizedOutputDetails = asRecord(normalized?.output_token_details);
+
+  if (anthropicUsage) {
+    const baseInput =
+      typeof anthropicUsage.input_tokens === 'number'
+        ? anthropicUsage.input_tokens
+        : 0;
+    const cacheCreation =
+      typeof anthropicUsage.cache_creation_input_tokens === 'number'
+        ? anthropicUsage.cache_creation_input_tokens
+        : 0;
+    const cacheRead =
+      typeof anthropicUsage.cache_read_input_tokens === 'number'
+        ? anthropicUsage.cache_read_input_tokens
+        : 0;
+    const inputTokens = baseInput + cacheCreation + cacheRead;
+    const cachedTokens = cacheRead;
+    const rawOutput =
+      typeof anthropicUsage.output_tokens === 'number'
+        ? anthropicUsage.output_tokens
+        : 0;
+    const thoughtsTokens =
+      typeof anthropicUsage.output_tokens_details?.thinking_tokens === 'number'
+        ? anthropicUsage.output_tokens_details.thinking_tokens
+        : 0;
+    const outputTokens = Math.max(rawOutput - thoughtsTokens, 0);
+    const totalTokens = inputTokens + rawOutput;
+
+    return {
+      inputTokens,
+      inputUncachedTokens: Math.max(inputTokens - cachedTokens, 0),
+      outputTokens,
+      cachedTokens,
+      toolUsePromptTokens: 0,
+      thoughtsTokens,
+      totalTokens,
+      inputTokenDetails: {
+        ...(normalizedInputDetails ? structuredClone(normalizedInputDetails) : {}),
+        cache_creation: cacheCreation,
+        cache_read: cacheRead,
+      } as IDataObject,
+      outputTokenDetails: {
+        ...(normalizedOutputDetails ? structuredClone(normalizedOutputDetails) : {}),
+        text: outputTokens,
+        reasoning: thoughtsTokens,
+      } as IDataObject,
+    };
+  }
 
   const inputTokens =
     geminiUsage?.promptTokenCount ??
@@ -286,11 +363,15 @@ function extractThoughtsFromContent(content: unknown): unknown[] {
 
   return content.filter((block) => {
     const value = asRecord(block);
-    return (
-      value?.thought === true ||
-      value?.type === 'thinking' ||
-      value?.type === 'reasoning'
-    );
+    if (!value) return false;
+    if (value.type === 'thinking') {
+      return typeof value.thinking === 'string'
+        ? value.thinking.length > 0
+        : typeof value.text === 'string'
+          ? value.text.length > 0
+          : false;
+    }
+    return value.thought === true || value.type === 'reasoning';
   });
 }
 
@@ -532,6 +613,23 @@ function compactGeminiMetadata(
     : undefined;
 }
 
+function compactAnthropicMetadata(
+  anthropic: AnthropicResponseMetadata | undefined,
+): IDataObject | undefined {
+  if (!anthropic) return undefined;
+
+  const {
+    usage: _usage,
+    tokenUsage: _tokenUsage,
+    requestDetails: _requestDetails,
+    ...metadata
+  } = anthropic;
+
+  return Object.keys(metadata).length > 0
+    ? (structuredClone(metadata) as IDataObject)
+    : undefined;
+}
+
 /**
  * Mirrors the lifecycle used by n8n's native chat-model nodes. Calling
  * addInputData/addOutputData makes the AI subnode show its execution status
@@ -607,6 +705,12 @@ export class UniversalChatModelTracing extends BaseCallbackHandler {
     const geminiRequests = Array.isArray(gemini?.requestDetails)
       ? structuredClone(gemini.requestDetails) as GeminiRequestDetail[]
       : undefined;
+    const anthropic = findAnthropicMetadata(output);
+    const anthropicMetadata = compactAnthropicMetadata(anthropic);
+    const anthropicRequests = Array.isArray(anthropic?.requestDetails)
+      ? structuredClone(anthropic.requestDetails) as AnthropicRequestDetail[]
+      : undefined;
+    const rawUsageMetadata = gemini?.usageMetadata ?? anthropic?.usage;
     const thoughts = this.includeThoughts
       ? extractThoughtsFromResult(output)
       : [];
@@ -653,11 +757,15 @@ export class UniversalChatModelTracing extends BaseCallbackHandler {
       ...(codeExecutions && codeExecutions.length > 0
         ? { codeExecutions: structuredClone(codeExecutions) }
         : {}),
-      ...(gemini?.usageMetadata
-        ? { usageMetadata: structuredClone(gemini.usageMetadata) as IDataObject }
+      ...(rawUsageMetadata
+        ? { usageMetadata: structuredClone(rawUsageMetadata) as IDataObject }
         : {}),
       ...(geminiMetadata ? { gemini: geminiMetadata } : {}),
       ...(geminiRequests ? { geminiRequests: geminiRequests as unknown as IDataObject[] } : {}),
+      ...(anthropicMetadata ? { anthropic: anthropicMetadata } : {}),
+      ...(anthropicRequests
+        ? { anthropicRequests: anthropicRequests as unknown as IDataObject[] }
+        : {}),
     };
 
     recordAgentModelMetadata({
@@ -675,14 +783,20 @@ export class UniversalChatModelTracing extends BaseCallbackHandler {
       ...(structuredOutput
         ? { structuredOutput: structuredClone(structuredOutput) }
         : {}),
-      ...(gemini?.usageMetadata
-        ? { usageMetadata: structuredClone(gemini.usageMetadata) as IDataObject }
+      ...(rawUsageMetadata
+        ? { usageMetadata: structuredClone(rawUsageMetadata) as IDataObject }
         : {}),
       ...(geminiMetadata
         ? { gemini: structuredClone(geminiMetadata) as IDataObject }
         : {}),
       ...(geminiRequests
         ? { geminiRequests: structuredClone(geminiRequests) as unknown as IDataObject[] }
+        : {}),
+      ...(anthropicMetadata
+        ? { anthropic: structuredClone(anthropicMetadata) as IDataObject }
+        : {}),
+      ...(anthropicRequests
+        ? { anthropicRequests: structuredClone(anthropicRequests) as unknown as IDataObject[] }
         : {}),
     });
 
@@ -707,15 +821,18 @@ export class UniversalChatModelTracing extends BaseCallbackHandler {
         prompts: structuredClone(runDetails.prompts),
         outputText,
         tokenUsage: structuredClone(tokenUsage),
-        ...(gemini?.usageMetadata
+        ...(rawUsageMetadata
           ? {
               usageMetadata: structuredClone(
-                gemini.usageMetadata,
+                rawUsageMetadata,
               ) as IDataObject,
             }
           : {}),
         ...(geminiMetadata
           ? { gemini: structuredClone(geminiMetadata) as IDataObject }
+          : {}),
+        ...(anthropicMetadata
+          ? { anthropic: structuredClone(anthropicMetadata) as IDataObject }
           : {}),
       });
     }

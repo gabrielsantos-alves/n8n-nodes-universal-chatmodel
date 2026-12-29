@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.44 - 2026-12-29
+
+- Amplia os recursos nativos do provedor **Anthropic (Claude)** sem alterar o comportamento de Google Gemini ou OpenAI Compatible:
+  - **Structured Output Schema (JSON):** adiciona suporte nativo via `output_config.format` (`type: "json_schema"`), com validação prévia de JSON, normalização automática de `additionalProperties: false` em objetos quando omitido (preservando keywords como `enum`) e promoção dos campos estruturados na saída do AI Agent.
+  - **Thinking Mode, Efforts e Include Thoughts:** substitui o toggle simples por **Thinking Mode** (`adaptive`, `enabled`, `disabled`), **Thinking / Output Effort** (`low`, `medium`, `high`, `xhigh`, `max` via `output_config.effort`) e **Include Thoughts** (`display: "summarized"` e controle de privacidade de `thoughts`), mantendo retrocompatibilidade em runtime com workflows salvos que usavam `thinking: true`.
+  - **Telemetria de tokens e diagnósticos de requisição:** adiciona **Include Anthropic Request Details in Output** (`anthropicRequests` por chamada, em chamadas normais e streaming, ocultando blocos/deltas de thinking quando `Include Thoughts` está desativado), captura raw `usageMetadata` (incluindo `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens_details.thinking_tokens` -> `thoughtsTokens`, `server_tool_use`, `service_tier`, `inference_geo` e `clientTiming`) e envia métricas para AI Agent V1/V2/V3, `Usage Reporter` e `logAiEvent`.
+  - **Prompt Caching automático:** adiciona opção **Prompt Caching** (`disabled`, `5m`, `1h`) enviando `cache_control: { type: "ephemeral", ttl }` no nível raiz da requisição.
+  - **Model Request Timeout:** adiciona timeout configurável (`requestTimeoutMs`, padrão `60000` ms, `0` desativa) para chamadas normais e streaming, integrado ao **Retry On Fail** como falha transitória (`ETIMEDOUT`).
+  - **Custom Headers (JSON):** permite enviar headers HTTP adicionais (`clientOptions.defaultHeaders`) em requisições para Anthropic ou AI Gateways (ex.: headers de tenant, autenticação ou `anthropic-beta`).
+  - **Listagem de modelos via credencial nativa:** corrige `getAnthropicModels` para ler `creds.url || creds.baseUrl` (compatível com o campo Base URL da credencial `anthropicApi` do n8n).
+- Atualiza o `README.md` completo em inglês e amplia a suíte para 120 testes automatizados.
+
 ## 1.0.43 - 2026-11-26
 
 - Corrige falha de hot-update sem reinício do container no n8n 2.32.6 (`The specified package could not be loaded` / `ENOENT` em `.../@langchain/core/node_modules/langsmith/run_trees.cjs`) ao atualizar a partir de versões anteriores (ex.: `1.0.34`–`1.0.37`):

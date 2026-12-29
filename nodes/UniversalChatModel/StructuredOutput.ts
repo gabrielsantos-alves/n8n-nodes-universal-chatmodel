@@ -67,3 +67,62 @@ export function mergeStructuredOutput(
     target[key] = structuredClone(value);
   }
 }
+
+function normalizeObjectSchemaNode(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => normalizeObjectSchemaNode(entry));
+  }
+  const record = asRecord(value);
+  if (!record) return value;
+
+  const normalized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (key === 'properties' || key === '$defs' || key === 'definitions') {
+      const nested = asRecord(entry);
+      if (nested) {
+        const mapped: Record<string, unknown> = {};
+        for (const [propKey, propSchema] of Object.entries(nested)) {
+          mapped[propKey] = normalizeObjectSchemaNode(propSchema);
+        }
+        normalized[key] = mapped;
+      } else {
+        normalized[key] = entry;
+      }
+    } else if (
+      key === 'items' ||
+      key === 'additionalProperties' ||
+      key === 'anyOf' ||
+      key === 'oneOf' ||
+      key === 'allOf'
+    ) {
+      normalized[key] = normalizeObjectSchemaNode(entry);
+    } else {
+      normalized[key] = entry;
+    }
+  }
+
+  const isObjectSchema =
+    normalized.type === 'object' ||
+    (Array.isArray(normalized.type) && normalized.type.includes('object')) ||
+    asRecord(normalized.properties) !== undefined;
+  if (isObjectSchema && normalized.additionalProperties === undefined) {
+    normalized.additionalProperties = false;
+  }
+
+  return normalized;
+}
+
+/**
+ * Anthropic native structured outputs (`output_config.format` with
+ * `type: "json_schema"`) require `additionalProperties: false` on object
+ * schemas. Fill it recursively only when omitted, without removing or
+ * rewriting other valid JSON Schema keywords such as `enum` or `const`.
+ */
+export function normalizeAnthropicJsonSchema(
+  schema: Record<string, unknown>,
+): Record<string, unknown> {
+  return normalizeObjectSchemaNode(structuredClone(schema)) as Record<
+    string,
+    unknown
+  >;
+}
